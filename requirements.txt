@@ -1,6 +1,5 @@
 MetaTrader5
 pandas
-matplotlib
-ta
+numpy
 requests
 python-dotenv
