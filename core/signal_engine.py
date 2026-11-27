@@ -168,6 +168,10 @@ def _align_h4_trend(df_h1: pd.DataFrame, df_h4: pd.DataFrame) -> tuple[pd.Series
     return merged['h4_up'].eq(True).reset_index(drop=True), merged['h4_down'].eq(True).reset_index(drop=True)
 
 
+detect_confirmed_swings = _detect_confirmed_swings
+align_h4_trend = _align_h4_trend
+
+
 def _cluster_sr_chronological(
     times: np.ndarray,
     levels: np.ndarray,

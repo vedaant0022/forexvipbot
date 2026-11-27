@@ -31,17 +31,50 @@ STALE_DATA_DAYS = 7
 
 SCORE_THRESHOLD = 5
 MIN_ADX = 20.0
-PRIMARY_STOP_ATR = 1.5
-PRIMARY_RR_RATIO = 2.0
 OOS_SPLIT_RATIO = 0.6
 MAX_PORTFOLIO_CONCURRENT = 3
 MAX_CURRENCY_EXPOSURE = 2
 
+PRIMARY_EXIT_PARAMS = {
+    'stop_atr': 1.5,
+    'rr_ratio': 2.5,
+    'sl_tp_mode': 'atr',
+    'breakeven_r': 1.5,
+    'trail_swing': True,
+    'trail_activation_r': 1.5,
+    'exit_on_ema_cross': True,
+    'exit_on_h4_flip': True,
+    'min_hold_bars_for_early_exit': 2,
+}
+
 VARIANT_PRESETS = [
-    ('atr_1.5x_rr2.0', {'stop_atr': 1.5, 'rr_ratio': 2.0, 'sl_tp_mode': 'atr'}),
-    ('atr_1.5x_rr1.5', {'stop_atr': 1.5, 'rr_ratio': 1.5, 'sl_tp_mode': 'atr'}),
-    ('atr_2.0x_rr1.5', {'stop_atr': 2.0, 'rr_ratio': 1.5, 'sl_tp_mode': 'atr'}),
-    ('signal_sr_tp', {'stop_atr': 1.5, 'rr_ratio': 2.0, 'sl_tp_mode': 'signal'}),
+    ('dyn_swing_rr2.5', PRIMARY_EXIT_PARAMS),
+    (
+        'dyn_part_rr3.0',
+        {
+            'stop_atr': 1.5,
+            'rr_ratio': 3.0,
+            'sl_tp_mode': 'atr',
+            'partial_tp_r': 1.5,
+            'move_to_be_on_partial': True,
+            'exit_on_ema_cross': True,
+            'exit_on_h4_flip': True,
+            'min_hold_bars_for_early_exit': 2,
+        },
+    ),
+    (
+        'dyn_ema_be_rr2',
+        {
+            'stop_atr': 1.5,
+            'rr_ratio': 2.0,
+            'sl_tp_mode': 'atr',
+            'breakeven_r': 1.5,
+            'exit_on_ema_cross': True,
+            'exit_on_h4_flip': True,
+            'min_hold_bars_for_early_exit': 2,
+        },
+    ),
+    ('static_atr_rr2', {'stop_atr': 1.5, 'rr_ratio': 2.0, 'sl_tp_mode': 'atr'}),
 ]
 
 
@@ -165,17 +198,18 @@ def run_all_backtests(offline: bool = False, save_cache: bool = True, use_subbar
                 h1,
                 symbol,
                 atr_series,
-                rr_ratio=PRIMARY_RR_RATIO,
-                stop_atr=PRIMARY_STOP_ATR,
+                h4_data=h4,
                 enter_on_next_open=True,
                 rollover_spread_mult=2.0,
                 use_mt5_specs=not offline,
                 subbar_fetcher=subbar_fetcher,
+                **PRIMARY_EXIT_PARAMS,
             )
 
             portfolio_inputs[symbol] = {
                 'signals': signals,
                 'price_data': h1,
+                'h4_data': h4,
                 'atr_series': atr_series,
                 'subbar_fetcher': subbar_fetcher,
             }
@@ -204,11 +238,7 @@ def run_all_backtests(offline: bool = False, save_cache: bool = True, use_subbar
                 print(f"⚠️ All signals skipped for {symbol}: {summary['skipped']}")
 
             for name, params in VARIANT_PRESETS:
-                if (
-                    params['stop_atr'] == PRIMARY_STOP_ATR
-                    and params['rr_ratio'] == PRIMARY_RR_RATIO
-                    and params['sl_tp_mode'] == 'atr'
-                ):
+                if params == PRIMARY_EXIT_PARAMS:
                     v_is, v_oos = is_sum, oos_sum
                 else:
                     v_trades = backtest_signals(
@@ -217,6 +247,7 @@ def run_all_backtests(offline: bool = False, save_cache: bool = True, use_subbar
                         symbol,
                         atr_series,
                         output_path=None,
+                        h4_data=h4,
                         enter_on_next_open=True,
                         rollover_spread_mult=2.0,
                         use_mt5_specs=not offline,
@@ -251,11 +282,10 @@ def run_all_backtests(offline: bool = False, save_cache: bool = True, use_subbar
 
         if portfolio_inputs:
             shared_cfg = BacktestConfig(
-                rr_ratio=PRIMARY_RR_RATIO,
-                stop_atr=PRIMARY_STOP_ATR,
                 enter_on_next_open=True,
                 rollover_spread_mult=2.0,
                 use_mt5_specs=not offline,
+                **PRIMARY_EXIT_PARAMS,
             )
             port_res = run_portfolio_backtest(
                 portfolio_inputs,

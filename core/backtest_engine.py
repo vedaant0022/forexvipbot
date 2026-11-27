@@ -13,6 +13,8 @@ try:
 except ImportError:
     mt5 = None
 
+from core.signal_engine import align_h4_trend, detect_confirmed_swings
+
 
 pip_settings: dict[str, dict[str, Any]] = {
     'XAUUSDm': {'pip_size': 0.01, 'pip_value': 1.0, 'spread_pips': 25.0},
@@ -79,6 +81,20 @@ class BacktestConfig:
     max_risk_overage: float = 1.25
     close_open_at_end: bool = True
     use_mt5_specs: bool = True
+    # Rule-based dynamic exit controls (all opt-in; default None/False preserves static behavior)
+    breakeven_r: float | None = None
+    partial_tp_r: float | None = None
+    partial_tp_fraction: float = 0.5
+    move_to_be_on_partial: bool = True
+    trail_atr_mult: float | None = None
+    trail_swing: bool = False
+    trail_activation_r: float = 1.0
+    swing_lookback: int = 5
+    exit_on_ema_cross: bool = False
+    exit_on_h4_flip: bool = False
+    max_hold_bars: int | None = None
+    stagnation_min_r: float = 0.5
+    min_hold_bars_for_early_exit: int = 1
 
 
 @dataclass
@@ -201,15 +217,17 @@ def _align_price_and_atr(
     price_data: pd.DataFrame,
     atr_series: pd.Series | None,
     atr_period: int,
+    h4_data: pd.DataFrame | None = None,
+    swing_lookback: int = 5,
 ) -> pd.DataFrame:
-    """Sort OHLC data chronologically and align or compute ATR without index drift."""
+    """Sort OHLC data chronologically and align ATR, EMA21, causal swings, and optional H4 trend."""
     required = {'time', 'open', 'high', 'low', 'close'}
     missing = required - set(price_data.columns)
     if missing:
         raise ValueError(f"price_data is missing required columns: {sorted(missing)}")
 
     df = price_data.copy()
-    df['time'] = pd.to_datetime(df['time'])
+    df['time'] = pd.to_datetime(df['time']).dt.as_unit('ns')
 
     if atr_series is not None:
         if isinstance(atr_series, pd.Series) and atr_series.index.equals(df.index):
@@ -224,6 +242,20 @@ def _align_price_and_atr(
     df = df.sort_values('time').drop_duplicates(subset=['time'], keep='last').reset_index(drop=True)
     if atr_series is None:
         df['_atr'] = compute_atr(df, period=atr_period).to_numpy(dtype=float)
+
+    df['_ema21'] = df['close'].ewm(span=21, adjust=False).mean()
+    sw_h, sw_l = detect_confirmed_swings(df['high'], df['low'], swing_lookback)
+    df['_last_hh'] = sw_h.ffill()
+    df['_last_ll'] = sw_l.ffill()
+
+    if h4_data is not None and not h4_data.empty:
+        h4_up, h4_down = align_h4_trend(df, h4_data)
+        df['_h4_up'] = h4_up.to_numpy(dtype=bool)
+        df['_h4_down'] = h4_down.to_numpy(dtype=bool)
+    else:
+        df['_h4_up'] = False
+        df['_h4_down'] = False
+
     return df
 
 
@@ -392,18 +424,31 @@ def _finalize_trade_record(
     trade: dict[str, Any],
     exit_time: pd.Timestamp,
     exit_price: float,
-    result: str,
+    result: str | None,
     exit_reason: str,
     pip_size: float,
     commission: float,
     balance_before: float,
+    lot_override: float | None = None,
+    swap_override: float | None = None,
 ) -> tuple[dict[str, Any], float, float]:
     """Compute realized PnL including commission & swap, update balance, and format trade record."""
     mult = 1.0 if trade['direction'] == 'long' else -1.0
+    closed_lots = float(trade['lot_size']) if lot_override is None else float(lot_override)
     profit_pips = mult * (exit_price - trade['entry_price']) / pip_size
-    swap_dollars = float(trade.get('swap_dollars', 0.0))
-    net_dollars = profit_pips * trade['pip_value'] * trade['lot_size'] - commission + swap_dollars
+    swap_dollars = float(trade.get('swap_dollars', 0.0)) if swap_override is None else float(swap_override)
+    net_dollars = profit_pips * trade['pip_value'] * closed_lots - commission + swap_dollars
     balance_after = balance_before + net_dollars
+
+    if result is None:
+        if net_dollars > 1e-9:
+            final_result = 'win'
+        elif net_dollars < -1e-9:
+            final_result = 'loss'
+        else:
+            final_result = 'breakeven'
+    else:
+        final_result = result
 
     record = {
         'symbol': trade['symbol'],
@@ -414,14 +459,14 @@ def _finalize_trade_record(
         'stop_loss': trade['stop_loss'],
         'take_profit': trade['take_profit'],
         'exit_price': exit_price,
-        'lot_size': trade['lot_size'],
+        'lot_size': closed_lots,
         'sl_pips': round(trade['sl_pips'], 2),
         'PnL_pips': round(profit_pips, 2),
         'commission_$': round(commission, 2),
         'swap_$': round(swap_dollars, 2),
         'PnL_$': round(net_dollars, 2),
         'balance_after': round(balance_after, 2),
-        'result': result,
+        'result': final_result,
         'exit_reason': exit_reason,
     }
     return record, net_dollars, balance_after
@@ -472,7 +517,7 @@ def summarize_backtest(
             'skipped': skipped_map,
         }
 
-    closed = df_trades[df_trades['result'].isin(['win', 'loss'])]
+    closed = df_trades[df_trades['result'].isin(['win', 'loss', 'breakeven'])]
     wins = closed[closed['result'] == 'win']
     losses = closed[closed['result'] == 'loss']
 
@@ -628,11 +673,18 @@ def _try_open_trade(
     return {
         'symbol': symbol,
         'entry_time': bar_time,
+        'entry_bar_idx': bar_idx,
         'direction': direction,
         'entry_price': entry_price,
         'stop_loss': sl,
         'take_profit': tp,
+        'initial_risk_dist': abs(entry_price - sl),
+        'best_price': entry_price,
+        'partial_done': False,
+        'sl_moved': None,
         'lot_size': lot_size,
+        'min_lot': spec['min_lot'],
+        'lot_step': spec['lot_step'],
         'sl_pips': sl_pips,
         'pip_value': pip_val,
         'pip_size': pip_size,
@@ -640,6 +692,156 @@ def _try_open_trade(
         'last_rollover_day': (bar_time - pd.Timedelta(hours=cfg.rollover_utc_hour)).date(),
         'currencies': _symbol_currencies(symbol),
     }
+
+
+def _process_trade_bar(
+    trade: dict[str, Any],
+    bar: pd.Series,
+    bar_idx: int,
+    cur_time: pd.Timestamp,
+    cur_spread: float,
+    slippage: float,
+    pip_size: float,
+    cfg: BacktestConfig,
+    balance: float,
+    closed_trades: list[dict[str, Any]],
+    last_loss_exit_bar: dict[str, int],
+    subbar_df: pd.DataFrame | None = None,
+    subbar_fetcher: Callable[[pd.Timestamp, pd.Timestamp], pd.DataFrame] | None = None,
+    is_entry_bar: bool = False,
+) -> tuple[bool, float]:
+    """
+    Process a single bar for an open trade: swaps, hard SL/TP, partial scale-out +
+    breakeven, momentum/structure early exits, and causal trailing-stop updates.
+    Returns (still_open, updated_balance).
+    """
+    if not is_entry_bar:
+        _accrue_swap(trade, cur_time, cfg)
+
+    # 1. Check hard SL/TP hit (disable open-gap check on the entry bar itself).
+    exit_info = _resolve_bar_exit(
+        trade, bar, cur_spread, slippage,
+        check_open_gap=not is_entry_bar, subbar_df=subbar_df, subbar_fetcher=subbar_fetcher,
+    )
+    if exit_info is not None:
+        exit_price, _, exit_reason = exit_info
+        if exit_reason == 'sl' and trade.get('sl_moved') == 'be':
+            exit_reason = 'be_sl'
+        elif exit_reason == 'sl' and trade.get('sl_moved') == 'trail':
+            exit_reason = 'trail_sl'
+
+        commission = cfg.commission_per_lot * trade['lot_size']
+        record, pnl_dollars, balance = _finalize_trade_record(
+            trade=trade, exit_time=cur_time, exit_price=exit_price,
+            result=None, exit_reason=exit_reason, pip_size=pip_size,
+            commission=commission, balance_before=balance,
+        )
+        if pnl_dollars < -1e-9:
+            last_loss_exit_bar[trade['direction']] = bar_idx
+        closed_trades.append(record)
+        return False, balance
+
+    is_long = trade['direction'] == 'long'
+    mult = 1.0 if is_long else -1.0
+    fav_px = float(bar['high']) if is_long else float(bar['low']) + cur_spread
+    risk_dist = trade['initial_risk_dist']
+
+    # 2. Partial scale-out and/or breakeven trigger (SL takes effect from next bar onward).
+    if cfg.partial_tp_r is not None and not trade['partial_done'] and risk_dist > 0:
+        partial_target = trade['entry_price'] + mult * risk_dist * cfg.partial_tp_r
+        if mult * (fav_px - partial_target) >= 0:
+            trade['partial_done'] = True
+            orig_lots = trade['lot_size']
+            close_lots = round(
+                math.floor((orig_lots * cfg.partial_tp_fraction / trade['lot_step']) + 1e-9) * trade['lot_step'],
+                8,
+            )
+            if close_lots >= trade['min_lot'] and round(orig_lots - close_lots, 8) >= trade['min_lot']:
+                partial_swap = trade['swap_dollars'] * (close_lots / orig_lots)
+                trade['swap_dollars'] -= partial_swap
+                commission = cfg.commission_per_lot * close_lots
+                record, _, balance = _finalize_trade_record(
+                    trade=trade, exit_time=cur_time, exit_price=partial_target,
+                    result=None, exit_reason='partial_tp', pip_size=pip_size,
+                    commission=commission, balance_before=balance,
+                    lot_override=close_lots, swap_override=partial_swap,
+                )
+                closed_trades.append(record)
+                trade['lot_size'] = round(orig_lots - close_lots, 8)
+
+            if cfg.move_to_be_on_partial and mult * (trade['entry_price'] - trade['stop_loss']) > 0:
+                trade['stop_loss'] = trade['entry_price']
+                trade['sl_moved'] = 'be'
+
+    if cfg.breakeven_r is not None and trade['sl_moved'] is None and risk_dist > 0:
+        be_target = trade['entry_price'] + mult * risk_dist * cfg.breakeven_r
+        if mult * (fav_px - be_target) >= 0 and mult * (trade['entry_price'] - trade['stop_loss']) > 0:
+            trade['stop_loss'] = trade['entry_price']
+            trade['sl_moved'] = 'be'
+
+    # 3. Momentum / structure / stagnation early exits at bar close.
+    close_exit_px = float(bar['close']) if is_long else float(bar['close']) + cur_spread
+    bars_held = bar_idx - trade['entry_bar_idx']
+    if not is_entry_bar and bars_held >= cfg.min_hold_bars_for_early_exit:
+        early_reason = None
+        if cfg.exit_on_ema_cross:
+            ema21 = bar.get('_ema21', np.nan)
+            if np.isfinite(ema21) and (
+                (is_long and float(bar['close']) < float(ema21))
+                or (not is_long and float(bar['close']) > float(ema21))
+            ):
+                early_reason = 'ema_exit'
+
+        if early_reason is None and cfg.exit_on_h4_flip:
+            h4_against = bool(bar.get('_h4_down', False)) if is_long else bool(bar.get('_h4_up', False))
+            if h4_against:
+                early_reason = 'h4_flip_exit'
+
+        if early_reason is None and cfg.max_hold_bars is not None and bars_held >= cfg.max_hold_bars and risk_dist > 0:
+            unrealized_r = mult * (close_exit_px - trade['entry_price']) / risk_dist
+            if unrealized_r < cfg.stagnation_min_r:
+                early_reason = 'time_stop'
+
+        if early_reason is not None:
+            commission = cfg.commission_per_lot * trade['lot_size']
+            record, pnl_dollars, balance = _finalize_trade_record(
+                trade=trade, exit_time=cur_time, exit_price=close_exit_px,
+                result=None, exit_reason=early_reason, pip_size=pip_size,
+                commission=commission, balance_before=balance,
+            )
+            if pnl_dollars < -1e-9:
+                last_loss_exit_bar[trade['direction']] = bar_idx
+            closed_trades.append(record)
+            return False, balance
+
+    # 4. Update best price & ratchet trailing stop (effective from next bar onward).
+    if is_long:
+        trade['best_price'] = max(trade['best_price'], float(bar['high']))
+    else:
+        trade['best_price'] = min(trade['best_price'], float(bar['low']) + cur_spread)
+
+    if (cfg.trail_atr_mult is not None or cfg.trail_swing) and risk_dist > 0:
+        peak_r = mult * (trade['best_price'] - trade['entry_price']) / risk_dist
+        if peak_r >= cfg.trail_activation_r:
+            candidates: list[float] = []
+            bar_atr = float(bar.get('_atr', np.nan))
+            if cfg.trail_atr_mult is not None and np.isfinite(bar_atr) and bar_atr > 0:
+                cand_atr = trade['best_price'] - mult * cfg.trail_atr_mult * bar_atr
+                if mult * (close_exit_px - cand_atr) > 0:
+                    candidates.append(cand_atr)
+
+            if cfg.trail_swing:
+                sw_col = '_last_ll' if is_long else '_last_hh'
+                cand_sw = float(bar.get(sw_col, np.nan))
+                if np.isfinite(cand_sw) and mult * (close_exit_px - cand_sw) > 0:
+                    candidates.append(cand_sw)
+
+            for cand in candidates:
+                if mult * (cand - trade['stop_loss']) > 0:
+                    trade['stop_loss'] = cand
+                    trade['sl_moved'] = 'trail'
+
+    return True, balance
 
 
 def _close_open_at_end(
@@ -721,10 +923,11 @@ def run_backtest(
     quote_rate_series: pd.Series | None = None,
     subbar_data: pd.DataFrame | None = None,
     subbar_fetcher: Callable[[pd.Timestamp, pd.Timestamp], pd.DataFrame] | None = None,
+    h4_data: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """
     Run a causal, bar-by-bar backtest enforcing concurrency limits, bar-based loss
-    cooldowns, spread/rollover/slippage/commission/swap costs, and risk caps.
+    cooldowns, spread/rollover/slippage/commission/swap costs, and dynamic exits.
     """
     cfg = config or BacktestConfig()
     if cfg.sl_tp_mode not in {'atr', 'signal'}:
@@ -734,7 +937,10 @@ def run_backtest(
     if price_data.empty or signals.empty:
         return _empty_result(symbol, cfg.initial_balance, skipped, output_path)
 
-    df_price = _align_price_and_atr(price_data, atr_series, cfg.atr_period)
+    df_price = _align_price_and_atr(
+        price_data, atr_series, cfg.atr_period,
+        h4_data=h4_data, swing_lookback=cfg.swing_lookback,
+    )
     spec = _resolve_instrument_spec(symbol, cfg.spread_pips, cfg.use_mt5_specs)
     pip_size = spec['pip_size']
     base_spread = spec['spread_pips'] * pip_size
@@ -744,7 +950,7 @@ def run_backtest(
     time_to_idx = {ts: idx for idx, ts in enumerate(df_price['time'])}
     signals_by_bar: dict[int, list[pd.Series]] = {}
     sig_df = signals.copy()
-    sig_df['time'] = pd.to_datetime(sig_df['time'])
+    sig_df['time'] = pd.to_datetime(sig_df['time']).dt.as_unit('ns')
     sig_df = sig_df.sort_values('time')
 
     for _, sig_row in sig_df.iterrows():
@@ -767,28 +973,19 @@ def run_backtest(
         bar_time = bar['time']
         cur_spread = _effective_spread(base_spread, bar_time, cfg)
 
-        # 1. Accrue overnight swaps & process exits for trades opened on earlier bars.
+        # 1. Process exits & dynamic management for trades opened on earlier bars.
         still_open: list[dict[str, Any]] = []
         for trade in open_trades:
-            _accrue_swap(trade, bar_time, cfg)
-            exit_info = _resolve_bar_exit(
-                trade, bar, cur_spread, slippage,
-                check_open_gap=True, subbar_df=subbar_data, subbar_fetcher=subbar_fetcher,
+            keep, balance = _process_trade_bar(
+                trade=trade, bar=bar, bar_idx=bar_idx, cur_time=bar_time,
+                cur_spread=cur_spread, slippage=slippage, pip_size=pip_size,
+                cfg=cfg, balance=balance, closed_trades=closed_trades,
+                last_loss_exit_bar=last_loss_exit_bar,
+                subbar_df=subbar_data, subbar_fetcher=subbar_fetcher,
+                is_entry_bar=False,
             )
-            if exit_info is None:
+            if keep:
                 still_open.append(trade)
-                continue
-
-            exit_price, result, exit_reason = exit_info
-            commission = cfg.commission_per_lot * trade['lot_size']
-            record, pnl_dollars, balance = _finalize_trade_record(
-                trade=trade, exit_time=bar_time, exit_price=exit_price,
-                result=result, exit_reason=exit_reason, pip_size=pip_size,
-                commission=commission, balance_before=balance,
-            )
-            if result == 'loss' or pnl_dollars < 0:
-                last_loss_exit_bar[trade['direction']] = bar_idx
-            closed_trades.append(record)
         open_trades = still_open
 
         # 2. If enter_on_next_open=True, execute signals generated on the previous bar's close.
@@ -803,24 +1000,16 @@ def run_backtest(
                     use_bar_open_entry=True, signal_atr=sig_atr,
                 )
                 if new_trade is not None:
-                    # Check intra-bar exit on this same entry bar (without open-gap since entry WAS open).
-                    exit_info = _resolve_bar_exit(
-                        new_trade, bar, cur_spread, slippage,
-                        check_open_gap=False, subbar_df=subbar_data, subbar_fetcher=subbar_fetcher,
+                    keep, balance = _process_trade_bar(
+                        trade=new_trade, bar=bar, bar_idx=bar_idx, cur_time=bar_time,
+                        cur_spread=cur_spread, slippage=slippage, pip_size=pip_size,
+                        cfg=cfg, balance=balance, closed_trades=closed_trades,
+                        last_loss_exit_bar=last_loss_exit_bar,
+                        subbar_df=subbar_data, subbar_fetcher=subbar_fetcher,
+                        is_entry_bar=True,
                     )
-                    if exit_info is None:
+                    if keep:
                         open_trades.append(new_trade)
-                    else:
-                        exit_price, result, exit_reason = exit_info
-                        commission = cfg.commission_per_lot * new_trade['lot_size']
-                        record, pnl_dollars, balance = _finalize_trade_record(
-                            trade=new_trade, exit_time=bar_time, exit_price=exit_price,
-                            result=result, exit_reason=exit_reason, pip_size=pip_size,
-                            commission=commission, balance_before=balance,
-                        )
-                        if result == 'loss' or pnl_dollars < 0:
-                            last_loss_exit_bar[new_trade['direction']] = bar_idx
-                        closed_trades.append(record)
             pending_signals = []
 
         # 3. Record bar-close mark-to-market equity.
@@ -904,7 +1093,10 @@ def run_portfolio_backtest(
         if price_data.empty:
             continue
         sym_cfg = data.get('config') or base_cfg
-        df_price = _align_price_and_atr(price_data, data.get('atr_series'), sym_cfg.atr_period)
+        df_price = _align_price_and_atr(
+            price_data, data.get('atr_series'), sym_cfg.atr_period,
+            h4_data=data.get('h4_data'), swing_lookback=sym_cfg.swing_lookback,
+        )
         spec = _resolve_instrument_spec(sym, sym_cfg.spread_pips, sym_cfg.use_mt5_specs)
         pip_size = spec['pip_size']
         base_spread = spec['spread_pips'] * pip_size
@@ -915,7 +1107,7 @@ def run_portfolio_backtest(
         signals_by_idx: dict[int, list[pd.Series]] = {}
         if not signals.empty:
             sig_df = signals.copy()
-            sig_df['time'] = pd.to_datetime(sig_df['time'])
+            sig_df['time'] = pd.to_datetime(sig_df['time']).dt.as_unit('ns')
             for _, srow in sig_df.sort_values('time').iterrows():
                 bidx = time_to_idx.get(srow['time'])
                 if bidx is None:
@@ -950,7 +1142,7 @@ def run_portfolio_backtest(
     equity_rows: list[dict[str, Any]] = []
 
     for cur_time in sorted(all_times):
-        # 1. Process exits on any symbol that has a bar at cur_time.
+        # 1. Process exits & dynamic management on any symbol that has a bar at cur_time.
         still_open: list[dict[str, Any]] = []
         for trade in open_trades:
             sym = trade['symbol']
@@ -962,24 +1154,16 @@ def run_portfolio_backtest(
             bar = p['df'].iloc[bidx]
             p['last_bar'] = bar
             cur_spread = _effective_spread(p['base_spread'], cur_time, p['cfg'])
-            _accrue_swap(trade, cur_time, p['cfg'])
-            exit_info = _resolve_bar_exit(
-                trade, bar, cur_spread, p['slippage'],
-                check_open_gap=True, subbar_df=p['subbar_data'], subbar_fetcher=p['subbar_fetcher'],
+            keep, balance = _process_trade_bar(
+                trade=trade, bar=bar, bar_idx=bidx, cur_time=cur_time,
+                cur_spread=cur_spread, slippage=p['slippage'], pip_size=p['pip_size'],
+                cfg=p['cfg'], balance=balance, closed_trades=closed_trades,
+                last_loss_exit_bar=p['last_loss_bar'],
+                subbar_df=p['subbar_data'], subbar_fetcher=p['subbar_fetcher'],
+                is_entry_bar=False,
             )
-            if exit_info is None:
+            if keep:
                 still_open.append(trade)
-                continue
-            exit_price, result, exit_reason = exit_info
-            commission = p['cfg'].commission_per_lot * trade['lot_size']
-            record, pnl_dollars, balance = _finalize_trade_record(
-                trade=trade, exit_time=cur_time, exit_price=exit_price,
-                result=result, exit_reason=exit_reason, pip_size=p['pip_size'],
-                commission=commission, balance_before=balance,
-            )
-            if result == 'loss' or pnl_dollars < 0:
-                p['last_loss_bar'][trade['direction']] = bidx
-            closed_trades.append(record)
         open_trades = still_open
 
         # 2. Execute pending next-open entries & evaluate new signals per symbol at cur_time.
@@ -1019,23 +1203,16 @@ def run_portfolio_backtest(
                         use_bar_open_entry=True, signal_atr=sig_atr,
                     )
                     if new_trade is not None:
-                        exit_info = _resolve_bar_exit(
-                            new_trade, bar, cur_spread, p['slippage'],
-                            check_open_gap=False, subbar_df=p['subbar_data'], subbar_fetcher=p['subbar_fetcher'],
+                        keep, balance = _process_trade_bar(
+                            trade=new_trade, bar=bar, bar_idx=bidx, cur_time=cur_time,
+                            cur_spread=cur_spread, slippage=p['slippage'], pip_size=p['pip_size'],
+                            cfg=sym_cfg, balance=balance, closed_trades=closed_trades,
+                            last_loss_exit_bar=p['last_loss_bar'],
+                            subbar_df=p['subbar_data'], subbar_fetcher=p['subbar_fetcher'],
+                            is_entry_bar=True,
                         )
-                        if exit_info is None:
+                        if keep:
                             open_trades.append(new_trade)
-                        else:
-                            exit_price, result, exit_reason = exit_info
-                            commission = sym_cfg.commission_per_lot * new_trade['lot_size']
-                            record, pnl_dollars, balance = _finalize_trade_record(
-                                trade=new_trade, exit_time=cur_time, exit_price=exit_price,
-                                result=result, exit_reason=exit_reason, pip_size=p['pip_size'],
-                                commission=commission, balance_before=balance,
-                            )
-                            if result == 'loss' or pnl_dollars < 0:
-                                p['last_loss_bar'][new_trade['direction']] = bidx
-                            closed_trades.append(record)
                 p['pending'] = []
 
             if bidx < len(p['df']) - 1 and bidx in p['signals_by_idx']:
@@ -1128,6 +1305,20 @@ def backtest_signals(
     quote_rate_series: pd.Series | None = None,
     subbar_data: pd.DataFrame | None = None,
     subbar_fetcher: Callable[[pd.Timestamp, pd.Timestamp], pd.DataFrame] | None = None,
+    h4_data: pd.DataFrame | None = None,
+    breakeven_r: float | None = None,
+    partial_tp_r: float | None = None,
+    partial_tp_fraction: float = 0.5,
+    move_to_be_on_partial: bool = True,
+    trail_atr_mult: float | None = None,
+    trail_swing: bool = False,
+    trail_activation_r: float = 1.0,
+    swing_lookback: int = 5,
+    exit_on_ema_cross: bool = False,
+    exit_on_h4_flip: bool = False,
+    max_hold_bars: int | None = None,
+    stagnation_min_r: float = 0.5,
+    min_hold_bars_for_early_exit: int = 1,
 ) -> pd.DataFrame:
     """Backward-compatible wrapper around `run_backtest` returning the trades DataFrame."""
     config = BacktestConfig(
@@ -1150,6 +1341,19 @@ def backtest_signals(
         max_risk_overage=max_risk_overage,
         close_open_at_end=close_open_at_end,
         use_mt5_specs=use_mt5_specs,
+        breakeven_r=breakeven_r,
+        partial_tp_r=partial_tp_r,
+        partial_tp_fraction=partial_tp_fraction,
+        move_to_be_on_partial=move_to_be_on_partial,
+        trail_atr_mult=trail_atr_mult,
+        trail_swing=trail_swing,
+        trail_activation_r=trail_activation_r,
+        swing_lookback=swing_lookback,
+        exit_on_ema_cross=exit_on_ema_cross,
+        exit_on_h4_flip=exit_on_h4_flip,
+        max_hold_bars=max_hold_bars,
+        stagnation_min_r=stagnation_min_r,
+        min_hold_bars_for_early_exit=min_hold_bars_for_early_exit,
     )
     return run_backtest(
         signals=signals,
@@ -1161,4 +1365,5 @@ def backtest_signals(
         quote_rate_series=quote_rate_series,
         subbar_data=subbar_data,
         subbar_fetcher=subbar_fetcher,
+        h4_data=h4_data,
     ).trades

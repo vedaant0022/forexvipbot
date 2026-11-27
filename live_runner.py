@@ -24,7 +24,7 @@ PRICE_UPDATE_INTERVAL_MINUTES = 15
 MAX_SIGNAL_AGE_HOURS = 2
 SCORE_THRESHOLD = 5
 PRIMARY_STOP_ATR = 1.5
-PRIMARY_RR_RATIO = 2.0
+PRIMARY_RR_RATIO = 2.5
 MIN_ADX = 20.0
 
 SYMBOLS = ['XAUUSDm', 'EURUSDm', 'AUDUSDm', 'BTCUSDm']
@@ -160,6 +160,7 @@ def run_live_engine():
                 f"💰 Entry: {_fmt_price(symbol, entry_price)}\n"
                 f"🛑 ATR SL ({PRIMARY_STOP_ATR}x): {_fmt_price(symbol, sl)}\n"
                 f"🎯 ATR TP ({PRIMARY_RR_RATIO}:1): {_fmt_price(symbol, tp)}\n"
+                f"⚙️ Dynamic Rules: BE + Swing Trail @ +1.5R | Exit on H1 EMA21 / H4 flip\n"
                 f"🧱 H4 S/R Target: {tp_sr_text}"
             )
             send_telegram_message(message)

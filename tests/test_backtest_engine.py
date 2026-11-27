@@ -465,6 +465,151 @@ class TestBacktestEngine(unittest.TestCase):
         self.assertEqual(len(port.trades), 1)
         self.assertEqual(port.skipped["currency_exposure"], 1)
 
+    def test_partial_scale_out_and_breakeven_runner(self):
+        # Enter 0.25 lot at 1.1000 (SL=1.0990, TP=1.1030 for 3:1).
+        # Bar 2 hits +1.5R (1.1015) -> closes half (0.12 lot) at +1.5R and moves SL to BE (1.1000).
+        # Bar 3 drops back to 1.1000 -> remaining 0.13 lot exits at breakeven ('be_sl').
+        df_price = _make_ohlc(
+            [1.1000, 1.1000, 1.1018, 1.1002],
+            opens=[1.1000, 1.1000, 1.1002, 1.1015],
+            highs=[1.1005, 1.1005, 1.1020, 1.1016],
+            lows=[1.0995, 1.0995, 1.0998, 1.0999],
+        )
+        atr = pd.Series([0.0010] * 4, index=df_price.index)
+        signals = pd.DataFrame([{"time": df_price["time"].iloc[1], "close": 1.1000, "direction": "long"}])
+
+        res = run_backtest(
+            signals, df_price, "EURUSDm", atr_series=atr,
+            config=BacktestConfig(
+                rr_ratio=3.0,
+                spread_pips=0.0,
+                partial_tp_r=1.5,
+                partial_tp_fraction=0.5,
+                move_to_be_on_partial=True,
+                use_mt5_specs=False,
+            ),
+            output_path=None,
+        )
+        self.assertEqual(len(res.trades), 2)
+        p_leg, r_leg = res.trades.iloc[0], res.trades.iloc[1]
+        self.assertEqual(p_leg["exit_reason"], "partial_tp")
+        self.assertEqual(p_leg["lot_size"], 0.12)
+        self.assertAlmostEqual(p_leg["PnL_$"], 18.0, places=2)
+        self.assertEqual(r_leg["exit_reason"], "be_sl")
+        self.assertEqual(r_leg["result"], "breakeven")
+        self.assertEqual(r_leg["lot_size"], 0.13)
+        self.assertAlmostEqual(r_leg["PnL_$"], 0.0, places=2)
+        self.assertEqual(res.summary["final_balance_$"], 5018.0)
+
+    def test_partial_scale_out_respects_min_lot_floor(self):
+        # 0.01 lot cannot be split in MT5, so no partial leg is closed; SL still moves to BE.
+        df_price = _make_ohlc(
+            [1.1000, 1.1000, 1.1020, 1.1002],
+            opens=[1.1000, 1.1000, 1.1002, 1.1015],
+            highs=[1.1005, 1.1005, 1.1025, 1.1016],
+            lows=[1.0995, 1.0995, 1.0998, 1.0999],
+        )
+        atr = pd.Series([0.0025] * 4, index=df_price.index)  # SL=25 pips on 0.01 lot -> risk $2.50 with risk_pct=0.0005
+        signals = pd.DataFrame([{"time": df_price["time"].iloc[1], "close": 1.1000, "direction": "long"}])
+        res = run_backtest(
+            signals, df_price, "EURUSDm", atr_series=atr,
+            config=BacktestConfig(
+                risk_pct=0.0005,
+                rr_ratio=3.0,
+                spread_pips=0.0,
+                partial_tp_r=0.8,
+                move_to_be_on_partial=True,
+                use_mt5_specs=False,
+            ),
+            output_path=None,
+        )
+        self.assertEqual(len(res.trades), 1)
+        self.assertEqual(res.trades.iloc[0]["exit_reason"], "be_sl")
+
+    def test_atr_trailing_stop_locks_in_profit(self):
+        # Entry at 1.1000 (SL=1.0990, TP=1.1050). Bar 2 rallies to 1.1030 -> trail SL ratchets to 1.1015.
+        # Bar 3 pulls back to 1.1010 -> stops out at 1.1015 as a winning 'trail_sl'.
+        df_price = _make_ohlc(
+            [1.1000, 1.1000, 1.1025, 1.1012],
+            opens=[1.1000, 1.1000, 1.1002, 1.1025],
+            highs=[1.1005, 1.1005, 1.1030, 1.1026],
+            lows=[1.0995, 1.0995, 1.0998, 1.1010],
+        )
+        atr = pd.Series([0.0010] * 4, index=df_price.index)
+        signals = pd.DataFrame([{"time": df_price["time"].iloc[1], "close": 1.1000, "direction": "long"}])
+        res = run_backtest(
+            signals, df_price, "EURUSDm", atr_series=atr,
+            config=BacktestConfig(
+                rr_ratio=5.0,
+                spread_pips=0.0,
+                trail_atr_mult=1.5,
+                trail_activation_r=1.0,
+                use_mt5_specs=False,
+            ),
+            output_path=None,
+        )
+        t = res.trades.iloc[0]
+        self.assertEqual(t["exit_reason"], "trail_sl")
+        self.assertEqual(t["result"], "win")
+        self.assertAlmostEqual(t["exit_price"], 1.1015, places=6)
+        self.assertGreater(t["PnL_$"], 0.0)
+
+    def test_momentum_ema_and_stagnation_time_stop_exits(self):
+        # EMA cross exit: price drops below EMA21 on bar 3 without hitting SL.
+        df_price = _make_ohlc(
+            [1.1000, 1.1020, 1.1025, 1.0990],
+            opens=[1.1000, 1.1000, 1.1020, 1.1024],
+            highs=[1.1005, 1.1022, 1.1028, 1.1025],
+            lows=[1.0995, 1.0998, 1.1018, 1.0988],
+        )
+        atr = pd.Series([0.0050] * 4, index=df_price.index)
+        signals = pd.DataFrame([{"time": df_price["time"].iloc[1], "close": 1.1020, "direction": "long"}])
+        res_ema = run_backtest(
+            signals, df_price, "EURUSDm", atr_series=atr,
+            config=BacktestConfig(spread_pips=0.0, exit_on_ema_cross=True, use_mt5_specs=False),
+            output_path=None,
+        )
+        self.assertEqual(res_ema.trades.iloc[0]["exit_reason"], "ema_exit")
+
+        # Stagnation time-stop: trade stays flat for 3 bars (<0.5R) and exits on bar 4.
+        df_flat = _make_ohlc([1.1000] * 6, highs=[1.1002] * 6, lows=[1.0998] * 6)
+        atr_flat = pd.Series([0.0020] * 6, index=df_flat.index)
+        sig_flat = pd.DataFrame([{"time": df_flat["time"].iloc[1], "close": 1.1000, "direction": "long"}])
+        res_time = run_backtest(
+            sig_flat, df_flat, "EURUSDm", atr_series=atr_flat,
+            config=BacktestConfig(spread_pips=0.0, max_hold_bars=3, stagnation_min_r=0.5, use_mt5_specs=False),
+            output_path=None,
+        )
+        self.assertEqual(res_time.trades.iloc[0]["exit_reason"], "time_stop")
+        self.assertEqual(res_time.trades.iloc[0]["exit_time"], df_flat["time"].iloc[4])
+
+    def test_h4_flip_early_exit(self):
+        # 25 H4 bars rising then dropping sharply on bar 23 (available after bar 23 closes = +4h).
+        h4_times = pd.date_range("2026-01-01 00:00:00", periods=25, freq="4h")
+        h4_close = [1.1000 + 0.0010 * i for i in range(23)] + [1.0800, 1.0800]
+        h4 = pd.DataFrame({
+            "time": h4_times,
+            "open": h4_close,
+            "high": [c + 0.0005 for c in h4_close],
+            "low": [c - 0.0005 for c in h4_close],
+            "close": h4_close,
+        })
+        # H1 bars spanning around H4 bar 23 open (2026-01-04 20:00) through bar 24 close (+4h = 2026-01-05 00:00).
+        h1_times = pd.date_range("2026-01-04 16:00:00", "2026-01-05 04:00:00", freq="1h")
+        h1 = _make_ohlc([1.1200] * len(h1_times), start="2026-01-04 16:00:00")
+        h1["high"] = 1.1205
+        h1["low"] = 1.1195
+        atr = pd.Series([0.0100] * len(h1), index=h1.index)
+        sig = pd.DataFrame([{"time": h1["time"].iloc[1], "close": 1.1200, "direction": "long"}])
+
+        res = run_backtest(
+            sig, h1, "EURUSDm", atr_series=atr, h4_data=h4,
+            config=BacktestConfig(spread_pips=0.0, exit_on_h4_flip=True, use_mt5_specs=False),
+            output_path=None,
+        )
+        self.assertEqual(res.trades.iloc[0]["exit_reason"], "h4_flip_exit")
+        self.assertEqual(res.trades.iloc[0]["exit_time"], pd.Timestamp("2026-01-05 00:00:00"))
+
 
 if __name__ == "__main__":
     unittest.main()
